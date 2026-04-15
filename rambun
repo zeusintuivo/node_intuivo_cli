@@ -1,0 +1,278 @@
+#!/bin/bash
+set -xeuo pipefail
+
+
+function main(){
+
+  # === CONFIGURATION ===
+  RAMDISK_PATH="/tmp/ramdisk-cargo"
+  RAMDISK_SIZE="6G"
+  MIN_RAM_MB=2000
+  KEEP_RAMDISK=true
+  BUN_TARGET="debug"
+
+
+
+  # === exit strategies ===
+  keepramdisk() {
+    echo "[INFO] RAM disk preserved at $RAMDISK_PATH"
+  }
+
+  PROJECT_PATH=$(realpath ".")
+  PROJECT_NAME=$(basename "$PROJECT_PATH")
+
+
+  cleanup() {
+    echo "[INFO] Cleaning up RAM disk..."
+    cd "$PROJECT_PATH"
+    [[ -L node_modules ]] && unlink node_modules
+    cd ~
+    sudo umount "$RAMDISK_PATH" 2>/dev/null || true
+    sudo rm -rf "$RAMDISK_PATH"
+
+  }
+
+
+  # === PARSE ARGS ===
+  BUN_MODE=""
+  local -i RECACHE=0
+  for arg in "$@"; do
+    case $arg in
+      --help)
+        echo "$0 -- runs bun build in ramdisk
+        --clean remove ramdisk but not run bun build
+
+        --dist run bun run build
+        --build run bun run build
+        --run bun run
+        --debug run bun run  ... default is debug anyways
+
+        --recache build the node_modules.tar.gz cached file again
+        --remove run bun build and remove ramdisk on exit
+        --keep run bun build and keep ramdisk on exit
+        --help show this help
+        --test show this test
+
+        $0                  # builds dist debug and keeps ramdisk
+        $0 --debug          # builds debug and keeps ramdisk
+        $0 --dist --remove  # build dist and removes ramdisk
+        $0 --build --remove # build build and removes ramdisk
+        $0 --remove         # builds debug and removes ramdisk
+        $0 --dist           # build dist and keeps ramdisk
+        $0 --build          # build build and keeps ramdisk
+        $0 --clean          # just remove ramdisk
+
+        "
+        shift 1
+        exit
+        ;;
+      --recache) RECACHE=1 ; shift 1 ;;
+      --remove) KEEP_RAMDISK=false ; shift 1 ;;
+      --keep) KEEP_RAMDISK=true; shift 1 ;;
+      --build) BUN_TARGET="build"; BUN_MODE="--build"; shift 1 ;;
+      --run) BUN_TARGET="run"; BUN_MODE="--run"; shift 1 ;;
+      --dist) BUN_TARGET="dist"; BUN_MODE="--dist"; shift 1 ;;
+      --test) BUN_TARGET="test"; BUN_MODE="--test"; shift 1 ;;
+      --debug) BUN_MODE=""; shift 1 ;;
+      --clean)
+        shift 1
+        echo "[INFO] Cleaning RAM disk manually..."
+        cleanup
+        echo "[INFO] Done."
+        exit 0
+        ;;
+    esac
+
+  done
+
+
+
+
+  [[ "$KEEP_RAMDISK" = false ]] && echo "[INFO] removing RAM ON..."
+  [[ "$BUN_TARGET" = "build" ]] && echo "[INFO] ** build ..."
+  [[ "$BUN_TARGET" = "dist" ]] && echo "[INFO] ** dist ..."
+  [[ "$BUN_TARGET" = "run" ]] && echo "[INFO] ** run ..."
+  [[ "$BUN_TARGET" = "test" ]] && echo "[INFO] ** test ..."
+  [[ "$KEEP_RAMDISK" = false ]] && trap cleanup EXIT
+  [[ "$KEEP_RAMDISK" = true ]] && trap keepramdisk EXIT
+
+
+  # === RAM CHECK ===
+  echo "[INFO] Checking available memory..."
+  AVAILABLE_RAM=$(grep MemAvailable /proc/meminfo | awk '{print $2}')
+  RAM_MB=$((AVAILABLE_RAM / 1024))
+  if (( RAM_MB < MIN_RAM_MB )); then
+    echo "[WARN] Not enough RAM (${RAM_MB}MB available < ${MIN_RAM_MB}MB). Running on disk."
+    cd "$PROJECT_PATH"
+    bun run build $BUN_MODE
+    exit $?
+  fi
+
+
+
+
+  # === RAMDISK CHECK ===
+  if mountpoint -q "$RAMDISK_PATH"; then
+  {
+      echo "[INFO] RAM disk already mounted at $RAMDISK_PATH. Use --clean to remove it."
+      # exit 1
+  }
+  else
+  {
+      # === RAMDISK SETUP ===
+      echo "[INFO] Creating RAM disk at $RAMDISK_PATH (${RAMDISK_SIZE})"
+      sudo mkdir -p "$RAMDISK_PATH"
+      sudo mount -t tmpfs -o size=$RAMDISK_SIZE tmpfs "$RAMDISK_PATH"
+      sudo chown "$USER":"$USER" "$RAMDISK_PATH"
+  }
+  fi
+
+
+  # === JUST SOFTLINK node_modules FILES ===
+  echo "[INFO] Softlink node_modules to RAMDISK..."
+  mkdir -p "$RAMDISK_PATH/$PROJECT_NAME"
+  cd "$PROJECT_PATH" || echo "[ERROR] Failed to cd"
+  [[ -d node_modules ]] && rm -rf node_modules
+  [[ -L node_modules ]] && unlink node_modules
+  ln -s "$RAMDISK_PATH/$PROJECT_NAME/node_modules"
+  cd "$PROJECT_PATH" || echo "[ERROR] Failed to cd"
+
+  local possible_backup=node_modules_v023.tar.gz
+  local -i found=0
+
+  local posible_names="
+node_modules_v023.tar.gz
+node_modules_v024.tar.gz
+node_modules.tar.gz
+"
+  local -i counter=0
+  while read -r possible_backup ; do
+  {
+    counter=$(( counter++ ))
+    [ ${counter} -ge 5000 ] && break
+    [[ -z "${possible_backup}" ]] && continue
+    [[ ! -f "${possible_backup}"  ]] && continue
+    found=1
+    break
+  }
+  done <<< "${posible_names}"
+
+  pwd
+  mkdir -p "$RAMDISK_PATH/$PROJECT_NAME/node_modules"
+
+  if [ ${found} -eq 1 ] && [ ${RECACHE} -eq 0 ] ; then
+  {
+    # === FOUND NODE_MODULES CACHED  ===
+    echo "[INFO] Restoring cached node_modules to RAMDISK..."
+    cd node_modules
+    tar -xf "$PROJECT_PATH/${possible_backup}"
+  }
+  else
+  {
+
+    # === COPY PROJECT SOURCE FILES ===
+    # echo "[INFO] Copying source files to RAM..."
+    # mkdir -p "$RAMDISK_PATH/$PROJECT_NAME"
+    # cd "$PROJECT_PATH"
+    #
+    # cp *.json "$RAMDISK_PATH/$PROJECT_NAME/" 2>/dev/null || true
+    # cp *.js "$RAMDISK_PATH/$PROJECT_NAME/" 2>/dev/null || true
+    # cp -r src "$RAMDISK_PATH/$PROJECT_NAME/"
+    # mkdir -p "$RAMDISK_PATH/$PROJECT_NAME/node_modules"
+    # [[ -d node_modules ]] && rm -rf node_modules
+    # [[ -L node_modules ]] && unlink node_modules
+    # ln -s "$RAMDISK_PATH/$PROJECT_NAME/node_modules"
+
+
+    # === FOUND NODE_MODULES CACHED  ===
+    echo "[INFO] Recreate node_modules ..."
+
+
+    # === SAVE STATE PROJECT SOURCE FILES ===
+    # BEFORE_BUILD=""
+    # if [[ -d "$RAMDISK_PATH/$PROJECT_NAME/node_modules/$BUN_TARGET" ]]; then
+    #  echo "[INFO] Capturing existing binary list before build..."
+    #  BEFORE_BUILD=$(find "$RAMDISK_PATH/$PROJECT_NAME/node_modules/$BUN_TARGET" -maxdepth 1 -type f)
+    # fi
+
+
+
+
+    # === COMPILE IN RAM ===
+    # echo "[INFO] Compiling in RAM..."
+    # cd "$RAMDISK_PATH/$PROJECT_NAME"
+    cd "$PROJECT_PATH"
+    bun i
+
+    if [ ${RECACHE} -eq 1 ] ; then
+    {
+      local caching_name=node_modules.tar.gz
+      if [ ${found} -eq 1 ] ; then
+      {
+        caching_name="${possible_backup}"
+      }
+      fi
+      echo "[INFO] Recaching node_modules ${caching_name} ..."
+      if [[ -f "$PROJECT_PATH/${caching_name}" ]] ; then
+      {
+        rm -rf "$PROJECT_PATH/${caching_name}"
+      }
+      fi
+      cd "$RAMDISK_PATH/$PROJECT_NAME/node_modules" || exit 1
+      tar -czf "$PROJECT_PATH/${caching_name}" .
+    }
+    fi
+  }
+  fi
+
+  cd "$PROJECT_PATH"
+  [[ "$BUN_TARGET" = "build" ]] && bun run $BUN_MODE
+  [[ "$BUN_TARGET" = "dist" ]] && bun run $BUN_MODE
+  [[ "$BUN_TARGET" = "test" ]] && bun run $BUN_MODE
+
+  # === COPY BINARIES BACK ===
+  # BUILD_PATH="node_modules/$BUN_TARGET"
+  # DEST_PATH="$PROJECT_PATH/node_modules/$BUN_TARGET"
+  # echo "[INFO] Copying build output to: $DEST_PATH"
+  # mkdir -p "$DEST_PATH"
+  # cp -a node_modules/* "$PROJECT_PATH/node_modules/" 2>/dev/null || true
+
+  # === COMPARE STATE PROJECT SOURCE FILES ===
+  # echo "[INFO] Detecting newly built binaries..."
+  # AFTER_BUILD=$(find "$RAMDISK_PATH/$PROJECT_NAME/node_modules/$BUN_TARGET"  -maxdepth 1 -type f)
+  # for file in $AFTER_BUILD; do
+  #   if [[ ! "$BEFORE_BUILD" =~ $file ]]; then
+  #     echo "[INFO] Copying $(basename "$file") $DEST_PATH/"
+  #     cp "$file" "$DEST_PATH/"
+  #     echo "[INFO] Copying $(basename "$file") $PROJECT_PATH/ "
+  #     cp "$file" "$PROJECT_PATH/"
+  #   fi
+  #
+  # done
+  #
+  #
+  # === COMPARE STATE PROJECT SOURCE FILES ===
+  # echo "[INFO] Detecting newly built binaries..."
+  # AFTER_BUILD=$(find "$RAMDISK_PATH/$PROJECT_NAME/node_modules/$BUN_TARGET" -maxdepth 1 -type f -perm /111)
+
+  # for file in $AFTER_BUILD; do
+  #    if [[ ! "$BEFORE_BUILD" =~ $file ]]; then
+  #        echo "[INFO] Copying $(basename "$file") to $DEST_PATH/"
+  #        cp "$file" "$DEST_PATH/"
+  #        echo "[INFO] Copying $(basename "$file") to $PROJECT_PATH/"
+  #        cp "$file" "$PROJECT_PATH/"
+  #    fi
+  # done
+
+
+  # === CLEANUP ===
+  ls -la
+  echo "[✅ DONE] Executables are available in $PROJECT_PATH"
+
+} # end main
+
+main "${@-}"
+
+
+
+#
